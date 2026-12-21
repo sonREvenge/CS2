@@ -120,7 +120,8 @@ namespace cfg {
 		namespace bhop {
 			inline bool enabled = false;
 			inline int mode = 0;
-			inline int hit_chance = 80;
+			inline int hit_chance = 75;
+			inline bool auto_strafe = false;
 		}
 
 		namespace radar {

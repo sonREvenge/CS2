@@ -41,6 +41,7 @@ namespace offsets
 		constexpr std::ptrdiff_t m_predictableBaseAngle = 0x50;
 		constexpr std::ptrdiff_t m_unpredictableBaseAngle = 0xA4;
 		constexpr std::ptrdiff_t m_iIDEntIndex = 0x370C;
+		constexpr std::ptrdiff_t m_angEyeAngles = 0x3630;
 		constexpr std::ptrdiff_t m_fFlags = 0x3F4;
 
 		constexpr std::ptrdiff_t m_pWeaponServices = 0x12F0;

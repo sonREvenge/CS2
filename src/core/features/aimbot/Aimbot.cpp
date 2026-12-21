@@ -18,6 +18,10 @@ namespace {
 	constexpr float kMYaw = 0.022f;
 	constexpr uint32_t kFlagOnGround = 1u << 0;
 
+	constexpr WORD kScanLeft = 0x1E;
+	constexpr WORD kScanRight = 0x20;
+	constexpr WORD kScanSpace = 0x39;
+
 	using NtUserSendInputFn = LONG(WINAPI*)(UINT, LPINPUT, int);
 	NtUserSendInputFn g_nt_send_input = nullptr;
 	std::atomic_bool g_phys_space_down{ false };
@@ -91,13 +95,16 @@ namespace {
 			SendInput(1, &input, sizeof(INPUT));
 	}
 
-	void SendSpaceKey(bool down) {
+	void SendScanKey(WORD scancode, bool down) {
 		INPUT input{};
 		input.type = INPUT_KEYBOARD;
-		input.ki.wVk = VK_SPACE;
-		input.ki.wScan = static_cast<WORD>(MapVirtualKeyW(VK_SPACE, MAPVK_VK_TO_VSC));
-		input.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
+		input.ki.wScan = scancode;
+		input.ki.dwFlags = KEYEVENTF_SCANCODE | (down ? 0 : KEYEVENTF_KEYUP);
 		DispatchInput(input);
+	}
+
+	void SendSpaceKey(bool down) {
+		SendScanKey(kScanSpace, down);
 	}
 
 	void SendScrollJump() {
@@ -106,6 +113,12 @@ namespace {
 		input.mi.mouseData = static_cast<DWORD>(-WHEEL_DELTA);
 		input.mi.dwFlags = MOUSEEVENTF_WHEEL;
 		DispatchInput(input);
+	}
+
+	float NormalizeYawDelta(float delta) {
+		while (delta > 180.0f) delta -= 360.0f;
+		while (delta < -180.0f) delta += 360.0f;
+		return delta;
 	}
 
 	Vec2_t ComputeOrganicTremor(float t_sec, float amp) {
@@ -172,7 +185,8 @@ namespace {
 
 		bool bhop_enabled = false;
 		int bhop_mode = 0;
-		int bhop_hit_chance = 80;
+		int bhop_hit_chance = 75;
+		bool bhop_auto_strafe = false;
 	};
 
 	AimSettingsSnapshot CopyAimSettings() {
@@ -219,6 +233,7 @@ namespace {
 		s.bhop_enabled = cfg::world::bhop::enabled;
 		s.bhop_mode = cfg::world::bhop::mode;
 		s.bhop_hit_chance = cfg::world::bhop::hit_chance;
+		s.bhop_auto_strafe = cfg::world::bhop::auto_strafe;
 		return s;
 	}
 }
@@ -419,11 +434,29 @@ void Aimbot::Thread(std::stop_token stop) {
 
 	bool bhop_holding = false;
 	bool bhop_released_in_air = false;
+	bool bhop_prev_on_ground = true;
+	bool bhop_jump_pending = false;
+	int bhop_perfect_streak = 0;
+	int bhop_scroll_remaining = 0;
+	int bhop_strafe_dir = 0;
+	int bhop_strafe_pending_dir = 0;
+	bool bhop_yaw_valid = false;
+	float bhop_prev_yaw = 0.0f;
+	float bhop_yaw_accum = 0.0f;
+	clock::time_point bhop_jump_at{};
 	clock::time_point bhop_release_at{};
 	clock::time_point bhop_cooldown_until{};
+	clock::time_point bhop_next_scroll_at{};
+	clock::time_point bhop_strafe_switch_at{};
+	clock::time_point bhop_strafe_next_change_at{};
 	std::uniform_int_distribution<int> bhop_chance_dist(1, 100);
-	std::uniform_int_distribution<int> bhop_hold_dist(18, 28);
-	std::uniform_int_distribution<int> bhop_cd_dist(22, 34);
+	std::uniform_int_distribution<int> bhop_hold_dist(22, 46);
+	std::uniform_int_distribution<int> bhop_cd_dist(45, 80);
+	std::uniform_int_distribution<int> bhop_land_delay_dist(2, 16);
+	std::uniform_int_distribution<int> bhop_late_delay_dist(18, 38);
+	std::uniform_int_distribution<int> bhop_scroll_gap_dist(14, 26);
+	std::uniform_int_distribution<int> bhop_strafe_gap_dist(35, 75);
+	std::uniform_int_distribution<int> bhop_strafe_hold_dist(150, 230);
 
 	auto reset_aim = [&]() {
 		locked_player_index = -1;
@@ -449,12 +482,28 @@ void Aimbot::Thread(std::stop_token stop) {
 		trig_pending = false;
 	};
 
+	auto release_strafe = [&]() {
+		if (bhop_strafe_dir == -1)
+			SendScanKey(kScanLeft, false);
+		else if (bhop_strafe_dir == 1)
+			SendScanKey(kScanRight, false);
+		bhop_strafe_dir = 0;
+		bhop_strafe_pending_dir = 0;
+		bhop_yaw_valid = false;
+		bhop_yaw_accum = 0.0f;
+	};
+
 	auto reset_bhop = [&]() {
 		if (bhop_holding) {
 			SendSpaceKey(false);
 			bhop_holding = false;
 		}
 		bhop_released_in_air = false;
+		bhop_prev_on_ground = true;
+		bhop_jump_pending = false;
+		bhop_perfect_streak = 0;
+		bhop_scroll_remaining = 0;
+		release_strafe();
 	};
 
 	while (!stop.stop_requested()) {
@@ -529,38 +578,151 @@ void Aimbot::Thread(std::stop_token stop) {
 			continue;
 		}
 
+		const uintptr_t local_pawn = local.GetPawnAddress();
 		uint32_t live_flags = local.flags;
-		if (const uintptr_t local_pawn = local.GetPawnAddress())
+		if (local_pawn)
 			live_flags = proc->read<uint32_t>(local_pawn + offsets::pawn::m_fFlags);
 		const bool on_ground = (live_flags & kFlagOnGround) != 0;
 
 		if (bhop_key_down) {
+			const bool just_landed = on_ground && !bhop_prev_on_ground;
+
+			if (bhop_scroll_remaining > 0 && tick_start >= bhop_next_scroll_at) {
+				SendScrollJump();
+				--bhop_scroll_remaining;
+				if (bhop_scroll_remaining > 0)
+					bhop_next_scroll_at = tick_start + std::chrono::milliseconds(bhop_scroll_gap_dist(rng));
+			}
+
 			if (s.bhop_mode == 1) {
-				if (on_ground && tick_start >= bhop_cooldown_until) {
+				if (just_landed && !bhop_jump_pending && tick_start >= bhop_cooldown_until) {
 					const int chance = std::clamp(s.bhop_hit_chance, 10, 100);
-					if (chance >= 100 || bhop_chance_dist(rng) <= chance)
+					const bool hit = (chance >= 100) || (bhop_chance_dist(rng) <= chance);
+					if (hit) {
+						int delay_ms = bhop_land_delay_dist(rng);
+						if (bhop_perfect_streak >= 2) {
+							delay_ms = bhop_late_delay_dist(rng);
+							bhop_perfect_streak = 0;
+						}
+						else {
+							++bhop_perfect_streak;
+						}
+						bhop_jump_at = tick_start + std::chrono::milliseconds(delay_ms);
+						bhop_jump_pending = true;
+					}
+					else {
+						bhop_perfect_streak = 0;
+						bhop_cooldown_until = tick_start + std::chrono::milliseconds(bhop_cd_dist(rng));
+					}
+				}
+				if (bhop_jump_pending && tick_start >= bhop_jump_at) {
+					bhop_jump_pending = false;
+					if (on_ground) {
 						SendScrollJump();
+						bhop_scroll_remaining = (bhop_chance_dist(rng) <= 55) ? 1 : 0;
+						if (bhop_scroll_remaining > 0)
+							bhop_next_scroll_at = tick_start + std::chrono::milliseconds(bhop_scroll_gap_dist(rng));
+					}
 					bhop_cooldown_until = tick_start + std::chrono::milliseconds(bhop_cd_dist(rng));
 				}
 			}
 			else {
 				if (!on_ground) {
+					bhop_jump_pending = false;
 					if (!bhop_holding && !bhop_released_in_air) {
 						SendSpaceKey(false);
 						bhop_released_in_air = true;
 					}
 				}
-				else if (!bhop_holding && bhop_released_in_air && tick_start >= bhop_cooldown_until) {
-					const int chance = std::clamp(s.bhop_hit_chance, 10, 100);
-					if (chance >= 100 || bhop_chance_dist(rng) <= chance) {
+				else {
+					if (just_landed && !bhop_holding && bhop_released_in_air && !bhop_jump_pending && tick_start >= bhop_cooldown_until) {
+						const int chance = std::clamp(s.bhop_hit_chance, 10, 100);
+						const bool hit = (chance >= 100) || (bhop_chance_dist(rng) <= chance);
+						if (hit) {
+							int delay_ms = bhop_land_delay_dist(rng);
+							if (bhop_perfect_streak >= 2) {
+								delay_ms = bhop_late_delay_dist(rng);
+								bhop_perfect_streak = 0;
+							}
+							else {
+								++bhop_perfect_streak;
+							}
+							bhop_jump_at = tick_start + std::chrono::milliseconds(delay_ms);
+							bhop_jump_pending = true;
+						}
+						else {
+							bhop_perfect_streak = 0;
+							bhop_cooldown_until = tick_start + std::chrono::milliseconds(bhop_cd_dist(rng));
+						}
+					}
+					if (bhop_jump_pending && tick_start >= bhop_jump_at) {
+						bhop_jump_pending = false;
 						SendSpaceKey(true);
 						bhop_holding = true;
 						bhop_released_in_air = false;
 						bhop_release_at = tick_start + std::chrono::milliseconds(bhop_hold_dist(rng));
+						bhop_cooldown_until = tick_start + std::chrono::milliseconds(bhop_cd_dist(rng));
 					}
-					bhop_cooldown_until = tick_start + std::chrono::milliseconds(bhop_cd_dist(rng));
 				}
 			}
+
+			if (s.bhop_auto_strafe && !on_ground && local_pawn) {
+				if (bhop_strafe_pending_dir != 0 && tick_start >= bhop_strafe_switch_at) {
+					if (bhop_strafe_pending_dir == -1)
+						SendScanKey(kScanLeft, true);
+					else if (bhop_strafe_pending_dir == 1)
+						SendScanKey(kScanRight, true);
+					bhop_strafe_dir = bhop_strafe_pending_dir;
+					bhop_strafe_pending_dir = 0;
+					bhop_strafe_next_change_at = tick_start + std::chrono::milliseconds(bhop_strafe_hold_dist(rng));
+				}
+
+				const Vec3_t eye_angles = proc->read<Vec3_t>(local_pawn + offsets::pawn::m_angEyeAngles);
+				const float cur_yaw = eye_angles.y;
+				if (std::isfinite(cur_yaw)) {
+					if (bhop_yaw_valid) {
+						const float dyaw = NormalizeYawDelta(cur_yaw - bhop_prev_yaw);
+						bhop_yaw_accum = std::clamp(bhop_yaw_accum * 0.85f + dyaw, -15.0f, 15.0f);
+
+						if (bhop_strafe_pending_dir == 0 && tick_start >= bhop_strafe_next_change_at) {
+							constexpr float kStrafeThreshold = 1.5f;
+							int wanted_dir = 0;
+							if (bhop_yaw_accum >= kStrafeThreshold)
+								wanted_dir = -1;
+							else if (bhop_yaw_accum <= -kStrafeThreshold)
+								wanted_dir = 1;
+
+							if (wanted_dir != 0 && wanted_dir != bhop_strafe_dir) {
+								if (bhop_strafe_dir == 0) {
+									if (wanted_dir == -1)
+										SendScanKey(kScanLeft, true);
+									else
+										SendScanKey(kScanRight, true);
+									bhop_strafe_dir = wanted_dir;
+									bhop_strafe_next_change_at = tick_start + std::chrono::milliseconds(bhop_strafe_hold_dist(rng));
+								}
+								else {
+									if (bhop_strafe_dir == -1)
+										SendScanKey(kScanLeft, false);
+									else
+										SendScanKey(kScanRight, false);
+									bhop_strafe_dir = 0;
+									bhop_strafe_pending_dir = wanted_dir;
+									bhop_strafe_switch_at = tick_start + std::chrono::milliseconds(bhop_strafe_gap_dist(rng));
+								}
+								bhop_yaw_accum = 0.0f;
+							}
+						}
+					}
+					bhop_prev_yaw = cur_yaw;
+					bhop_yaw_valid = true;
+				}
+			}
+			else {
+				release_strafe();
+			}
+
+			bhop_prev_on_ground = on_ground;
 		}
 		else {
 			reset_bhop();

@@ -556,13 +556,15 @@ void Menu::RenderImpl() {
 					ImGui::Separator();
 
 					ImGui::Checkbox("Bunny Hop", &cfg::world::bhop::enabled);
-					ImGui::SetItemTooltip("Read-only legit bhop using NtUserSendInput while holding Space");
+					ImGui::SetItemTooltip("Hold Space to auto-jump with humanized timing (100% read-only via NtUserSendInput)");
 					ImGui::BeginDisabled(!cfg::world::bhop::enabled);
 					{
 						static const char* bhop_modes[] = { "Space", "Scroll Wheel" };
 						ImGui::Combo("Jump Mode##bhop", &cfg::world::bhop::mode, bhop_modes, IM_ARRAYSIZE(bhop_modes));
-						ImGui::SetItemTooltip("Scroll Wheel requires 'bind mwheeldown +jump' in CS2");
+						ImGui::SetItemTooltip("Scroll Wheel works best with 'bind mwheeldown +jump' in CS2");
 						ImGui::SliderInt("Hit Chance##bhop", &cfg::world::bhop::hit_chance, 10, 100, "%d%%");
+						ImGui::Checkbox("Auto-Strafe##bhop", &cfg::world::bhop::auto_strafe);
+						ImGui::SetItemTooltip("Humanized air-strafe with neutral gap between Q/A and D switches (release Z/W in air)");
 					}
 					ImGui::EndDisabled();
 					ImGui::Spacing();

@@ -127,7 +127,8 @@ bool Config::ReadImpl() {
 			const auto& bh = data["world"]["bhop"];
 			cfg::world::bhop::enabled = bh.value("enabled", false);
 			cfg::world::bhop::mode = std::clamp(bh.value("mode", 0), 0, 1);
-			cfg::world::bhop::hit_chance = std::clamp(bh.value("hit_chance", 80), 10, 100);
+			cfg::world::bhop::hit_chance = std::clamp(bh.value("hit_chance", 75), 10, 100);
+			cfg::world::bhop::auto_strafe = bh.value("auto_strafe", false);
 		}
 
 		cfg::world::radar::enabled = data["world"]["radar"].value("enabled", true);
@@ -275,6 +276,7 @@ bool Config::WriteImpl() {
 	data["world"]["bhop"]["enabled"] = cfg::world::bhop::enabled;
 	data["world"]["bhop"]["mode"] = cfg::world::bhop::mode;
 	data["world"]["bhop"]["hit_chance"] = cfg::world::bhop::hit_chance;
+	data["world"]["bhop"]["auto_strafe"] = cfg::world::bhop::auto_strafe;
 
 	data["world"]["radar"]["enabled"] = cfg::world::radar::enabled;
 	data["world"]["radar"]["no_rotate"] = cfg::world::radar::no_rotate;
